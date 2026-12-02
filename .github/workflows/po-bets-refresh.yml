@@ -1,6 +1,17 @@
-name: PO BETS data refresh
+name: PO BETS continuous data feed
+run-name: PO BETS feed - ${{ github.event_name }} - ${{ inputs.handoff_from || github.run_number }}
 on:
   workflow_dispatch:
+    inputs:
+      handoff_from:
+        description: Previous updater run (automatic)
+        required: false
+        type: string
+      verify_handoff:
+        description: Check continuation after a short installation session
+        required: false
+        default: false
+        type: boolean
   push:
     paths:
       - '.github/workflows/po-bets-refresh.yml'
@@ -8,6 +19,7 @@ on:
     - cron: '7,22,37,52 * * * *'
 permissions:
   contents: read
+  actions: write
   id-token: write
 concurrency:
   group: po-bets-public-data
@@ -15,11 +27,14 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 16
+    timeout-minutes: 355
     steps:
-      - name: Refresh sources and calculate forecasts without AI
+      - name: Feed public data without AI and renew the updater
         env:
           POBETS_SITE_URL: https://prono-central-nov26.sunsetaloes2.chatgpt.site
+          POBETS_CONTINUOUS_RUNNER: '1'
+          POBETS_SESSION_SECONDS: ${{ (github.event_name == 'push' || inputs.verify_handoff == true) && '300' || '19800' }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PYTHON_UPDATER'
           """Bounded, token-free HTTP updater. No AI, visitor identity or betting actions."""
@@ -31,10 +46,13 @@ jobs:
           import urllib.error
           import urllib.parse
           import urllib.request
-
+          
           class UpdaterError(Exception):
               pass
-
+          
+          class FatalUpdaterError(UpdaterError):
+              pass
+          
           class GitHubOIDC:
               """Use the runner's supported short-lived identity, without stored Site keys."""
               def __init__(self, audience):
@@ -42,7 +60,7 @@ jobs:
               def __call__(self):
                   if self.value and time.time()<self.expires-60:return self.value
                   url=os.environ.get('ACTIONS_ID_TOKEN_REQUEST_URL','');bearer=os.environ.get('ACTIONS_ID_TOKEN_REQUEST_TOKEN','');parsed=urllib.parse.urlsplit(url)
-                  if parsed.scheme!='https' or not parsed.hostname or not parsed.hostname.endswith('.actions.githubusercontent.com') or not bearer:raise UpdaterError('GitHub Actions OIDC permission is not available')
+                  if parsed.scheme!='https' or not parsed.hostname or not parsed.hostname.endswith('.actions.githubusercontent.com') or not bearer:raise FatalUpdaterError('GitHub Actions OIDC permission is not available')
                   url+=('&' if parsed.query else '?')+urllib.parse.urlencode({'audience':self.audience})
                   opener=urllib.request.build_opener(SameOrigin(parsed.scheme+'://'+parsed.netloc))
                   with opener.open(urllib.request.Request(url,headers={'Authorization':'Bearer '+bearer,'User-Agent':'PO-BETS-Code-Updater/0.23 (+https://prono-central-nov26.sunsetaloes2.chatgpt.site)'}),timeout=30) as r:value=json.loads(r.read(30000)).get('value')
@@ -51,39 +69,41 @@ jobs:
                       body=value.split('.')[1];claims=json.loads(base64.urlsafe_b64decode(body+'='*((4-len(body)%4)%4)));expires=float(claims['exp'])
                   except (ValueError,TypeError,AttributeError,IndexError,KeyError):raise UpdaterError('Invalid short-lived GitHub identity') from None
                   self.value,self.expires=value,expires;return value
-
+          
           class SameOrigin(urllib.request.HTTPRedirectHandler):
               def __init__(self, origin):
                   self.origin = origin
-
+          
               def redirect_request(self, req, fp, code, msg, headers, newurl):
                   parsed = urllib.parse.urlsplit(newurl)
                   if parsed.scheme + '://' + parsed.netloc != self.origin:
                       raise UpdaterError('Cross-origin updater redirect rejected')
                   return super().redirect_request(req, fp, code, msg, headers, newurl)
-
+          
           def checked_origin(value):
               parsed = urllib.parse.urlsplit(value)
               if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password or parsed.port not in (None,443) or parsed.path not in ('','/') or parsed.query or parsed.fragment:
                   raise UpdaterError('Use the published HTTPS Site origin')
               return parsed.scheme + '://' + parsed.netloc
-
+          
           class Updater:
-              def __init__(self, origin, token, run_id, *, maximum_seconds=780, opener=None, clock=time.monotonic, pause=time.sleep, emit=print):
+              def __init__(self, origin, token, run_id, *, maximum_seconds=780, opener=None, clock=time.monotonic, pause=time.sleep, emit=print, runner_mode=None):
                   self.origin = checked_origin(origin)
                   if not callable(token) and (not isinstance(token,str) or len(token)<32):
                       raise UpdaterError('Missing scoped scheduler token')
                   if not run_id or len(run_id)>120 or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:_-.' for c in run_id):
                       raise UpdaterError('Invalid scheduler run identifier')
                   self.token, self.run_id = token, run_id
+                  self.runner_mode,self.last_status,self.next_retry_at=runner_mode,None,None
                   self.clock, self.pause, self.emit = clock, pause, emit
                   self.deadline = clock()+min(840,max(1,maximum_seconds))
                   self.opener = opener or urllib.request.build_opener(SameOrigin(self.origin))
-
+          
               def call(self, path, body=None):
                   if path not in ('/api/internal/continuous-refresh','/api/internal/continuous-status','/api/internal/scheduler-status'):
                       raise UpdaterError('Updater route outside its scope')
                   headers={'x-omega-scheduler-run':self.run_id,'Accept':'application/json','User-Agent':'PO-BETS-Code-Updater/0.23 (+'+self.origin+')'}
+                  if self.runner_mode=='CONTINUOUS_V2':headers['x-omega-scheduler-mode']='CONTINUOUS_V2'
                   headers['x-omega-github-oidc' if callable(self.token) else 'x-omega-scheduler-token']=self.token() if callable(self.token) else self.token
                   data=None if body is None else json.dumps(body).encode()
                   if data is not None:headers['Content-Type']='application/json'
@@ -96,8 +116,8 @@ jobs:
                           if not isinstance(value,dict):raise UpdaterError('Invalid updater response')
                           return response.status,value
                   except urllib.error.HTTPError as error:
-                      if error.code in (401,403):raise UpdaterError('Scheduler authorization rejected') from None
-
+                      if error.code in (401,403):raise FatalUpdaterError('Scheduler authorization rejected') from None
+                      
                       if error.code==429:
                           try:retry=max(1,min(60,float(error.headers.get('Retry-After','15'))))
                           except (ValueError,TypeError):retry=15
@@ -105,12 +125,13 @@ jobs:
                       return error.code,{}
                   except (TimeoutError,urllib.error.URLError):
                       return 503,{}
-
+          
               def run(self):
                   cursor=None
                   retries=0
                   for step in range(500):
                       if self.clock()>=self.deadline:
+                          self.last_status='DEFERRED'
                           self.emit(json.dumps({'status':'DEFERRED','steps':step,'reason':'Run budget reached; the next scheduled run resumes durable progress','aiCalls':0}))
                           return 0
                       code,value=self.call('/api/internal/continuous-refresh',{'cursor':cursor} if cursor else {})
@@ -120,21 +141,23 @@ jobs:
                           cursor=(state.get('cycle') or {}).get('nextCursor')
                           continue
                       if code!=200:
-                          if 400<=code<500 and code not in (408,429):raise UpdaterError('Updater request rejected: HTTP '+str(code))
+                          if 400<=code<500 and code not in (408,429):raise FatalUpdaterError('Updater request rejected: HTTP '+str(code))
                           retries+=1
                           if retries>5:raise UpdaterError('Updater transport failed repeatedly: HTTP '+str(code))
                           self.pause(value.get('retryAfterSeconds',min(2**retries,15)));continue
                       retries=0
-                      if value.get('ownerRecordsWritten')!=0:raise UpdaterError('Unexpected update scope')
+                      if value.get('ownerRecordsWritten')!=0:raise FatalUpdaterError('Unexpected update scope')
                       result=value.get('result') or {}
                       self.emit(json.dumps({'step':step,'status':value.get('status'),'phase':value.get('phase'),'date':result.get('date'),'sport':result.get('sport'),'forecasts':result.get('forecasts'),'sourceErrors':len(result.get('errors') or []),'aiCalls':0}),flush=True)
                       cursor=value.get('nextCursor')
                       if value.get('status')=='COMPLETED':
                           status,receipt=self.call('/api/internal/scheduler-status')
-                          if status!=200 or receipt.get('lastSuccessfulRunId')!=self.run_id:raise UpdaterError('The completed update has no matching durable scheduler receipt')
+                          if status!=200 or receipt.get('lastSuccessfulRunId')!=self.run_id:raise FatalUpdaterError('The completed update has no matching durable scheduler receipt')
+                          self.last_status='VERIFIED'
                           self.emit(json.dumps({'status':'VERIFIED','runId':self.run_id,'aiCalls':0}),flush=True)
                           return 0
                       if value.get('status')=='COOLDOWN' and not cursor:
+                          self.last_status='UP_TO_DATE';self.next_retry_at=value.get('nextRetryAt')
                           self.emit(json.dumps({'status':'UP_TO_DATE','aiCalls':0}),flush=True)
                           return 0
                       if value.get('status') in ('BUSY','COOLDOWN'):
@@ -142,17 +165,107 @@ jobs:
                           except (ValueError,TypeError,KeyError):delay=5
                           self.pause(max(1,min(delay,15)))
                   raise UpdaterError('Updater exceeded its bounded number of steps')
-
+          
+          class RejectRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  raise FatalUpdaterError('GitHub continuation redirect rejected')
+          
+          class GitHubContinuation:
+              """Dispatch only this workflow in this repository with its ephemeral Actions token."""
+              def __init__(self,environ=None,opener=None,pause=time.sleep):
+                  env=os.environ if environ is None else environ
+                  self.repository=env.get('GITHUB_REPOSITORY','');self.ref=env.get('GITHUB_REF','')
+                  self.run_id='gh:'+env.get('GITHUB_RUN_ID','')+':'+env.get('GITHUB_RUN_ATTEMPT','1')
+                  self.token=env.get('GITHUB_TOKEN','')
+                  import re
+                  if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',self.repository) or any(p in ('.','..') for p in self.repository.split('/')) or not self.ref.startswith('refs/heads/') or not re.fullmatch(r'gh:[0-9]+:[0-9]+',self.run_id):
+                      raise FatalUpdaterError('Invalid GitHub continuation identity')
+                  if env.get('GITHUB_WORKFLOW_REF')!=self.repository+'/.github/workflows/po-bets-refresh.yml@'+self.ref:
+                      raise FatalUpdaterError('Continuation is restricted to the registered workflow')
+                  if env.get('GITHUB_API_URL','https://api.github.com')!='https://api.github.com' or len(self.token)<20 or any(c.isspace() for c in self.token):
+                      raise FatalUpdaterError('Missing or invalid ephemeral GitHub Actions token')
+                  self.url='https://api.github.com/repos/'+self.repository+'/actions/workflows/po-bets-refresh.yml'
+                  self.opener=opener or urllib.request.build_opener(RejectRedirect());self.pause=pause
+          
+              def call(self,method,path,body=None):
+                  headers={'Authorization':'Bearer '+self.token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28','User-Agent':'PO-BETS-Feed/0.24'}
+                  data=None if body is None else json.dumps(body).encode()
+                  if data is not None:headers['Content-Type']='application/json'
+                  for attempt in range(3):
+                      try:
+                          with self.opener.open(urllib.request.Request(self.url+path,data=data,headers=headers,method=method),timeout=15) as response:
+                              raw=response.read(131073)
+                              if len(raw)>131072:raise FatalUpdaterError('GitHub continuation response exceeds its bound')
+                              if method=='POST':
+                                  if response.status!=204:raise FatalUpdaterError('GitHub did not confirm continuation acceptance')
+                                  return True
+                              if response.status!=200:raise FatalUpdaterError('GitHub workflow state could not be read')
+                              try:value=json.loads(raw)
+                              except (ValueError,UnicodeDecodeError):raise FatalUpdaterError('GitHub returned invalid workflow state') from None
+                              if not isinstance(value,dict) or value.get('state') not in ('active','disabled_manually','disabled_inactivity','disabled_fork'):
+                                  raise FatalUpdaterError('GitHub workflow state could not be verified')
+                              return value
+                      except urllib.error.HTTPError as error:
+                          if error.code in (401,403):raise FatalUpdaterError('GitHub continuation requires actions: write in the workflow') from None
+                          if error.code not in (408,429) and error.code<500:raise FatalUpdaterError('GitHub continuation request was rejected: HTTP '+str(error.code)) from None
+                      except (TimeoutError,urllib.error.URLError):pass
+                      if attempt<2:self.pause(2**(attempt+1))
+                  raise UpdaterError('GitHub continuation is temporarily unavailable')
+          
+              def __call__(self):
+                  state=self.call('GET','')
+                  if state.get('state')!='active':return False
+                  return self.call('POST','/dispatches',{'ref':self.ref.removeprefix('refs/heads/'),'inputs':{'handoff_from':self.run_id}})
+          
+          class FeedSession:
+              """Bounded code session. Cron is backup; an authenticated dispatch continues it."""
+              def __init__(self,factory,handoff,*,session_seconds=19800,interval_seconds=600,clock=time.monotonic,wall_clock=time.time,pause=time.sleep,emit=print):
+                  self.factory,self.handoff=factory,handoff
+                  self.clock,self.wall_clock,self.pause,self.emit=clock,wall_clock,pause,emit
+                  self.duration=min(19800,max(300,float(session_seconds)));self.interval=min(600,max(60,float(interval_seconds)))
+          
+              def wait(self,until):
+                  while self.clock()<until:self.pause(min(45,until-self.clock()))
+          
+              def run(self):
+                  stop_updates=self.clock()+self.duration-150
+                  self.emit(json.dumps({'status':'FEED_SESSION_STARTED','cadenceSeconds':self.interval,'maximumSeconds':self.duration,'aiCalls':0}),flush=True)
+                  while self.clock()<stop_updates:
+                      started=self.clock()
+                      try:
+                          updater=self.factory(max(1,min(780,stop_updates-self.clock())))
+                          updater.run()
+                          if updater.last_status=='DEFERRED':
+                              self.wait(min(stop_updates,self.clock()+1));continue
+                          delay=max(1,started+self.interval-self.clock())
+                          if updater.last_status=='UP_TO_DATE' and updater.next_retry_at:
+                              try:delay=max(1,min(self.interval,datetime.datetime.fromisoformat(updater.next_retry_at.replace('Z','+00:00')).timestamp()-self.wall_clock()+1))
+                              except (ValueError,TypeError):delay=min(15,self.interval)
+                          self.wait(min(stop_updates,self.clock()+delay))
+                      except FatalUpdaterError:raise
+                      except (UpdaterError,json.JSONDecodeError):
+                          self.emit(json.dumps({'status':'RETRY_PENDING','reason':'Temporary update failure; durable progress is retained','aiCalls':0}),flush=True)
+                          self.wait(min(stop_updates,self.clock()+45))
+                  accepted=self.handoff()
+                  self.emit(json.dumps({'status':'HANDOFF_REQUESTED' if accepted else 'STOPPED_WORKFLOW_DISABLED','aiCalls':0}),flush=True)
+                  return 0
+          
           def main():
               run_id='gh:'+os.environ.get('GITHUB_RUN_ID','local')+':'+os.environ.get('GITHUB_RUN_ATTEMPT','1')
               try:
                   origin=checked_origin(os.environ.get('POBETS_SITE_URL',''));identity=os.environ.get('POBETS_SCHEDULER_TOKEN') or GitHubOIDC(origin)
+                  if os.environ.get('POBETS_CONTINUOUS_RUNNER')=='1':
+                      limit=os.environ.get('POBETS_SESSION_SECONDS','19800')
+                      if limit not in ('300','19800'):raise FatalUpdaterError('Invalid feed session duration')
+                      handoff=GitHubContinuation()
+                      factory=lambda seconds:Updater(origin,identity,run_id,maximum_seconds=seconds,runner_mode='CONTINUOUS_V2')
+                      return FeedSession(factory,handoff,session_seconds=int(limit)).run()
                   return Updater(origin,identity,run_id).run()
               except (UpdaterError,ValueError,json.JSONDecodeError) as error:
                   # Never print HTTP bodies, headers, environment variables or credentials.
                   print(json.dumps({'status':'FAILED','reason':str(error),'aiCalls':0}),file=sys.stderr)
                   return 1
-
+          
           if __name__=='__main__':
               raise SystemExit(main())
           PYTHON_UPDATER
