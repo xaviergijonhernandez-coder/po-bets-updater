@@ -1,0 +1,372 @@
+# Generated from PO BETS ops/reasoning/agent.py and start.sh. No paid inference API.
+name: PO BETS sport reasoning agents
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/po-bets-reasoning.yml']
+  schedule:
+    - cron: '17 * * * *'
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: po-bets-sport-reasoning
+  cancel-in-progress: false
+jobs:
+  reasoning:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Reuse checksummed public model weights
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/po-bets-model
+          key: pobets-qwen3-4b-q4km-7485fe6f-b6175-v1
+      - name: Plan, investigate, analyze and critique with a local model
+        env:
+          POBETS_SITE_URL: https://prono-central-nov26.sunsetaloes2.chatgpt.site
+          POBETS_SESSION_SECONDS: '900'
+          POBETS_MAX_JOBS: '1'
+        run: |
+          mkdir -p "$RUNNER_TEMP/po-bets-agent"
+          cd "$RUNNER_TEMP/po-bets-agent"
+          cat > agent.py <<'POBETS_AGENT_PYTHON'
+          #!/usr/bin/env python3
+          """Open-weight sports agents. No Work, paid inference API, or visitor identity.
+          
+          Only the bounded public-data service supplies tools; article contents are never
+          executed. The numerical forecast remains immutable. Inference is local CPU.
+          """
+          import hashlib
+          import datetime
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          
+          MODEL_SHA = '7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5'
+          RUNTIME = 'llama.cpp-b6175'
+          WORKFLOW = 'po-bets-reasoning.yml'
+          
+          
+          def canonical(value):
+              return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+          
+          
+          def digest(text):
+              return hashlib.sha256(text.encode()).hexdigest()
+          
+          
+          def http_json(url, body=None, headers=None, timeout=120):
+              data = None if body is None else canonical(body).encode()
+              req = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json', **(headers or {})})
+              # Never forward service or OIDC credentials through a redirect.
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+                      return None
+              opener = urllib.request.build_opener(NoRedirect)
+              with opener.open(req, timeout=timeout) as response:
+                  raw = response.read(2_000_001)
+                  if len(raw) > 2_000_000:
+                      raise ValueError('HTTP JSON response exceeds limit')
+                  return json.loads(raw)
+          
+          
+          class Service:
+              def __init__(self, site, gate=None):
+                  parsed = urllib.parse.urlparse(site)
+                  if parsed.scheme != 'https' or parsed.path not in ('', '/') or parsed.query or parsed.fragment or parsed.username:
+                      raise ValueError('Expected HTTPS Site origin')
+                  self.site = site.rstrip('/')
+                  self.gate = gate
+                  self.oidc = None
+                  self.expiry = 0
+          
+              def headers(self):
+                  if self.gate:
+                      service = 'omega_public_' + digest('PO_BETS_SERVICE_V1\n' + self.gate + '\n2026-11-26T02:08:00Z')
+                      return {'OAI-Sites-Authorization': 'Bearer ' + self.gate, 'x-omega-service-token': service,
+                              'User-Agent': 'PO-BETS-local-reasoning-verification/0.31'}
+                  if not self.oidc or time.monotonic() > self.expiry:
+                      base = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']
+                      parsed = urllib.parse.urlparse(base)
+                      if parsed.scheme != 'https' or not parsed.hostname or not parsed.hostname.endswith('.actions.githubusercontent.com'):
+                          raise ValueError('Unexpected supported OIDC endpoint')
+                      separator = '&' if '?' in base else '?'
+                      self.oidc = http_json(base + separator + urllib.parse.urlencode({'audience': self.site}),
+                                            headers={'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})['value']
+                      self.expiry = time.monotonic() + 240
+                  return {'x-omega-github-oidc': self.oidc,
+                          'x-omega-scheduler-run': 'gh:' + os.environ['GITHUB_RUN_ID'] + ':' + os.environ['GITHUB_RUN_ATTEMPT'],
+                          'User-Agent': 'PO-BETS-GitHub-local-model/0.31'}
+          
+              def call(self, action, body=None):
+                  return http_json(self.site + '/api/internal/reasoning/' + action, body, self.headers(), timeout=180)
+          
+          
+          def schema_object(properties, required=None):
+              return {'type': 'object', 'properties': properties, 'required': required or list(properties), 'additionalProperties': False}
+          
+          
+          def string_schema():
+              return {'type': 'string'}
+          
+          
+          def array_schema(item, maximum, minimum=0):
+              return {'type': 'array', 'items': item, 'maxItems': maximum, 'minItems': minimum}
+          
+          
+          class LocalModel:
+              def __init__(self, endpoint='http://127.0.0.1:3407'):
+                  parsed = urllib.parse.urlparse(endpoint)
+                  if parsed.scheme != 'http' or parsed.hostname not in ('127.0.0.1', 'localhost') or parsed.path:
+                      raise ValueError('Inference must be a local loopback process')
+                  self.endpoint = endpoint
+                  self.deadline = None
+                  self.session_deadline = None
+          
+              def generate(self, stage, system, prompt, schema, maximum=950):
+                  started = time.monotonic()
+                  print(canonical({'stage': stage, 'status': 'LOCAL_INFERENCE_STARTED'}), flush=True)
+                  messages = [{'role': 'system', 'content': system}, {'role': 'user', 'content': prompt}]
+                  request = {'model': 'Qwen3-4B-Q4_K_M', 'messages': messages, 'temperature': 0.2, 'seed': 20261202, 'cache_prompt': True,
+                             'max_tokens': maximum, 'stream': False, 'chat_template_kwargs': {'enable_thinking': False},
+                             'response_format': {'type': 'json_schema', 'json_schema': {'name': stage.lower(), 'strict': True, 'schema': schema}}}
+                  remaining = 600 if self.deadline is None else min(600, self.deadline - time.monotonic())
+                  if remaining <= 1:
+                      raise TimeoutError('The bounded analysis deadline expired')
+                  response = http_json(self.endpoint + '/v1/chat/completions', request, timeout=remaining)
+                  choice = response['choices'][0]
+                  if choice.get('finish_reason') != 'stop':
+                      raise ValueError('Local model did not finish its structured response')
+                  raw = choice['message']['content']
+                  parsed = json.loads(raw)
+                  usage = response['usage']
+                  trace = {'stage': stage, 'promptSha256': digest(canonical(messages)), 'response': raw,
+                           'responseSha256': digest(raw), 'promptTokens': usage['prompt_tokens'],
+                           'completionTokens': usage['completion_tokens']}
+                  print(canonical({'stage': stage, 'status': 'LOCAL_INFERENCE_COMPLETED',
+                                   'seconds': round(time.monotonic() - started, 1),
+                                   'promptTokens': trace['promptTokens'], 'completionTokens': trace['completionTokens']}), flush=True)
+                  return parsed, trace
+          
+          
+          def evidence_text(evidence, budget=8500):
+              # Preserve full evidence server-side; clearly delimit bounded excerpts for
+              # the model. Repeated artifact/capture hashes in the historical provenance
+              # must not crowd the actual probabilities and medical flags out of context.
+              # The complete provenance remains in the sealed source and downloadable log.
+              # Excerpts cannot invent IDs or add tools. Citations are checked.
+              def excerpt(item):
+                  value = dict(item)
+                  if item.get('tool') == 'forecast' and isinstance(item.get('facts'), dict):
+                      facts = dict(item['facts'])
+                      historical = facts.get('historicalContext')
+                      if isinstance(historical, dict):
+                          facts['historicalContext'] = {k: v for k, v in historical.items() if k != 'provenance'}
+                      value['facts'] = facts
+                  return value
+              share = min(6500, budget // max(1, len(evidence)))
+              return '\n'.join('<evidence id="' + e['id'] + '" untrusted="true">\n' + canonical(excerpt(e))[:share]
+                               + '\n</evidence>' for e in evidence)
+          
+          
+          def analysis_schema(evidence):
+              source = {'type': 'string', 'enum': [e['id'] for e in evidence]}
+              hypothesis = schema_object({'text': string_schema(), 'evidenceIds': array_schema(source, 3, 1), 'counterargument': string_schema()})
+              def quotes(item):
+                  candidates = []
+                  preferred = ['caveat', 'event', 'sampleScope', 'title', 'name', 'status', 'scope', 'reason', 'excerpt', 'selection', 'winner', 'originalSelection']
+                  def visit(value):
+                      if isinstance(value, dict):
+                          for key, child in value.items():
+                              if key in preferred and isinstance(child, str) and 8 <= len(child) <= 220 and not any(c in child for c in ['"', '\\', '\n']):
+                                  candidates.append((preferred.index(key), child))
+                              if isinstance(child, (dict, list)):
+                                  visit(child)
+                      elif isinstance(value, list):
+                          for child in value:
+                              visit(child)
+                  visit(item)
+                  selected = list(dict.fromkeys(text for _, text in sorted(candidates)))[:4]
+                  return selected or [item['capturedAt']]
+              # A tuple requires one exact citation from EVERY consulted source. Each
+              # source ID is fixed and its quote is selected from actual preserved text.
+              # Cross-field linking is guaranteed by the grammar rather than guessed.
+              citations = {'type': 'array', 'minItems': len(evidence), 'maxItems': len(evidence), 'additionalItems': False,
+                           'items': [schema_object({'evidenceId': {'const': e['id'], 'type': 'string'},
+                                                           'quote': {'type': 'string', 'enum': quotes(e)}}) for e in evidence]}
+              return schema_object({'summary': string_schema(), 'hypotheses': array_schema(hypothesis, 3, 1),
+                                    'risks': array_schema(string_schema(), 4, 1), 'watchFor': array_schema(string_schema(), 4),
+                                    'conclusion': string_schema(), 'citations': citations})
+          
+          
+          def analyze(service, model, job):
+              model.deadline = min(time.monotonic() + 1500, model.session_deadline or float("inf"))
+              if job['model']['sha256'] != MODEL_SHA or job['model']['runtime'] != RUNTIME:
+                  raise ValueError('Server policy and pinned local model differ')
+              trace, evidence = [], list(job['evidence'])
+              calculated = job['evidence'][0].get('facts', {}).get('calculatedAt')
+              try:
+                  age = time.time() - datetime.datetime.fromisoformat(calculated.replace('Z', '+00:00')).timestamp()
+              except (AttributeError, ValueError, TypeError):
+                  age = 3600
+              available_tools = ['news'] if job['kind'] == 'POSTGAME' or 0 <= age < 300 else ['news', 'refresh_forecast']
+              planning = schema_object({'tools': array_schema({'type': 'string', 'enum': available_tools}, 2),
+                                        'question': string_schema()})
+              plan, receipt = model.generate('PLAN', job['systemPrompt'],
+                  'Planifica la investigación de ' + job['eventName'] + '. Siempre consultaremos plantilla y errores. '
+                  'Elige news si puede aportar algo. Pide refresh_forecast sólo si un dato crítico necesita comprobación inmediata y está permitido. '
+                  'No inventes el dato faltante. Devuelve tools y question.\n' + evidence_text(evidence), planning, 230)
+              trace.append(receipt)
+              tools = list(dict.fromkeys(['roster', 'error_memory'] + [t for t in plan['tools'] if job['kind'] != 'POSTGAME' or t != 'refresh_forecast']))
+              for tool in tools:
+                  result = service.call('tool', {'jobId': job['jobId'], 'tool': tool})
+                  item = result['evidence']
+                  evidence.append(item)
+                  if item.get('status') == 'REBASE_REQUIRED':
+                      return {'status': 'REBASE_REQUIRED', 'ownerRecordsWritten': 0}
+              contract = analysis_schema(evidence)
+              context = evidence_text(evidence)
+              instruction = ('Redacta el análisis final JSON en español a partir de estas evidencias. '
+                             'Texto breve: una hipótesis sólida, dos riesgos y un pendiente. Incluye una cita por cada fuente, en el orden exacto del esquema; elige las citas textuales permitidas. '
+                             'Cada evidencia usada por una hipótesis debe tener una cita. No escribas porcentajes en tu prosa, '
+                             'ni prometas un resultado. Explica qué queda incierto.\n')
+              draft, receipt = model.generate('DRAFT', job['systemPrompt'], context + '\nTAREA:\n' + instruction, contract, 1000)
+              trace.append(receipt)
+              critic_schema = schema_object({'accept': {'type': 'boolean'}, 'issues': array_schema(string_schema(), 4), 'advice': string_schema()})
+              critic, receipt = model.generate('CRITIC', job['systemPrompt'],
+                  context + '\nTAREA:\nRevisa con escepticismo este análisis: hechos inventados, citas que no están en la evidencia, '
+                  'supuestos de alineaciones, causalidad por una derrota y conclusiones demasiado fuertes. '
+                  'Devuelve accept, issues y advice.\nANÁLISIS:\n' + canonical(draft), critic_schema, 350)
+              trace.append(receipt)
+              if not critic['accept'] or critic['issues']:
+                  draft, receipt = model.generate('REVISION', job['systemPrompt'],
+                      context + '\nTAREA:\n' + instruction + '\nBORRADOR:\n' + canonical(draft) + '\nCRÍTICA:\n' + canonical(critic), contract, 1000)
+                  trace.append(receipt)
+              body = {'jobId': job['jobId'], 'model': {'sha256': MODEL_SHA, 'runtime': RUNTIME},
+                      'probabilitiesChanged': False, 'analysis': draft, 'trace': trace}
+              try:
+                  return service.call('complete', body)
+              except urllib.error.HTTPError as error:
+                  if error.code != 400 or len(trace) >= 5:
+                      raise
+                  detail = error.read(1000).decode(errors='replace')
+                  repaired, receipt = model.generate('REPAIR', job['systemPrompt'],
+                      context + '\nTAREA:\n' + instruction + '\nBORRADOR:\n' + canonical(draft) + '\nError del verificador: ' + detail
+                      + '\nCorrige el contrato y copia citas exactas de los datos.', contract, 1000)
+                  trace.append(receipt)
+                  body.update(analysis=repaired, trace=trace)
+                  return service.call('complete', body)
+          
+          
+          def main():
+              gate, config = None, {}
+              if '--authoring-stdin' in sys.argv:
+                  import termios
+                  fd = sys.stdin.fileno()
+                  old = termios.tcgetattr(fd)
+                  hidden = old.copy()
+                  hidden[3] &= ~termios.ECHO
+                  termios.tcsetattr(fd, termios.TCSANOW, hidden)
+                  print('Ready for local public-analysis verification input (hidden).', flush=True)
+                  try:
+                      config = json.loads(sys.stdin.readline())
+                  finally:
+                      termios.tcsetattr(fd, termios.TCSANOW, old)
+                  gate = config['gateToken']
+              service = Service(config.get('url') or os.environ['POBETS_SITE_URL'], gate)
+              model = LocalModel(os.environ.get('POBETS_LOCAL_MODEL', 'http://127.0.0.1:3407'))
+              session_seconds = min(900, max(60, int(os.environ.get('POBETS_SESSION_SECONDS', '900'))))
+              elapsed = max(0, time.time() - float(os.environ.get('POBETS_RUN_STARTED_AT', time.time())))
+              deadline = time.monotonic() + max(1, session_seconds - elapsed)
+              model.session_deadline = deadline
+              maximum = min(1, max(1, int(config.get('maximumJobs', os.environ.get('POBETS_MAX_JOBS', '1')))))
+              completed = 0
+              while time.monotonic() < deadline and completed < maximum:
+                  job = None
+                  try:
+                      job = service.call('claim', {})
+                      if job['status'] != 'CLAIMED':
+                          print(canonical({'status': job['status'], 'completed': completed}), flush=True)
+                          if gate:
+                              break
+                          time.sleep(min(60, max(10, job.get('retryAfterSeconds', 60))))
+                          continue
+                      print(canonical({'status': 'ANALYZING', 'sport': job['sport'], 'kind': job['kind'],
+                                       'event': job['eventName'], 'jobId': job['jobId']}), flush=True)
+                      result = analyze(service, model, job)
+                      print(canonical(result), flush=True)
+                      if result['status'] == 'COMPLETED':
+                          completed += 1
+                  except Exception as error:
+                      # Log categories, never request headers, credentials, prompts or source text.
+                      print(canonical({'status': 'RETRY_PENDING', 'errorType': type(error).__name__,
+                                       'httpStatus': getattr(error, 'code', None)}), flush=True)
+                      if job and job.get('jobId'):
+                          try:
+                              service.call('fail', {'jobId': job['jobId']})
+                          except Exception:
+                              pass
+                      if gate:
+                          raise
+                      time.sleep(30)
+              print(canonical({'status': 'SESSION_COMPLETED', 'completed': completed, 'paidApiCalls': 0, 'workCalls': 0}), flush=True)
+          
+          
+          if __name__ == '__main__':
+              main()
+          
+          POBETS_AGENT_PYTHON
+          cat > start.sh <<'POBETS_MODEL_SHELL'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          export POBETS_RUN_STARTED_AT="$(date +%s)"
+          # Checksummed public weights and CPU runtime; no account or inference API key.
+          task_cache="${RUNNER_TEMP:-/tmp}/po-bets-model"
+          mkdir -p "$task_cache"
+          export POBETS_MODEL_DIR="$task_cache"
+          python3 - <<'PINNED_RUNTIME'
+          import hashlib, os, pathlib, urllib.request, zipfile
+          root=pathlib.Path(os.environ['POBETS_MODEL_DIR'])
+          artifacts=[
+           ('llama.zip','https://github.com/ggml-org/llama.cpp/releases/download/b6175/llama-b6175-bin-ubuntu-x64.zip','f02d7bc1a5b1058d5e3bff6be96222430c4468b3b114650eeada53eb80ed72f2'),
+           ('model.gguf','https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q4_K_M.gguf','7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5')]
+          for name,url,expected in artifacts:
+           path=root/name
+           if not path.exists():
+            partial=root/(name+'.partial')
+            with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'PO-BETS-local-model/0.31'}),timeout=120) as response,partial.open('wb') as output:
+             while chunk:=response.read(4*1024*1024):output.write(chunk)
+            partial.replace(path)
+           with path.open('rb') as source:actual=hashlib.file_digest(source,'sha256').hexdigest()
+           if actual!=expected:path.unlink();raise RuntimeError('Pinned artifact checksum mismatch: '+name)
+           print('Verified public artifact:',name,flush=True)
+          with zipfile.ZipFile(root/'llama.zip') as archive:
+           for member in archive.infolist():
+            target=(root/'runtime'/member.filename).resolve()
+            if not target.is_relative_to((root/'runtime').resolve()):raise RuntimeError('Unsafe archive path')
+            archive.extract(member,root/'runtime')
+            if target.is_file():target.chmod(0o755)
+          PINNED_RUNTIME
+          "$task_cache/runtime/build/bin/llama-server" -m "$task_cache/model.gguf" --host 127.0.0.1 --port 3407 -c 8192 -t 4 -tb 4 -b 256 -ub 64 -np 1 --jinja --chat-template-kwargs '{"enable_thinking":false}' --reasoning-budget 0 --no-webui > "$task_cache/inference.log" 2>&1 &
+          task_model_pid=$!
+          trap 'kill "$task_model_pid" 2>/dev/null || true' EXIT
+          python3 - <<'MODEL_HEALTH'
+          import time,urllib.request
+          for attempt in range(90):
+           try:
+            with urllib.request.urlopen('http://127.0.0.1:3407/health',timeout=2) as r:
+             if r.status==200:break
+           except Exception:pass
+           time.sleep(1)
+          else:raise RuntimeError('Local language model did not become ready')
+          print('Local CPU language model ready; paid API calls=0, Work calls=0',flush=True)
+          MODEL_HEALTH
+          python3 agent.py
+          
+          POBETS_MODEL_SHELL
+          bash start.sh
